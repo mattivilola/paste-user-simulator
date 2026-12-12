@@ -22,7 +22,9 @@ Open **Settings** from the menu bar to change the shortcut or speed. The default
 
 **Keep typing after switching apps** applies when typing starts with the caret at the end of the field. The destination must keep that field focused, expose the caret, and accept background keystrokes. Otherwise, the session keeps its place and waits. Returning to the original field with the caret at its end resumes a session that started there. You can also refocus the original field, place the caret where you want to continue, and resume manually.
 
-If an editor shows **No text field detected**, turn on **Compatibility Mode** in Settings, click inside the editor, and press the typing shortcut again. When an app exposes only a container around its editor, Compatibility Mode types in that window while it stays active. Clicking, pressing a key, or changing focus pauses typing. Refocus the original editor, check the caret, and resume. Simulated typos are off in this mode.
+For web editors such as the X composer in Brave, click inside the editor and press the shortcut. The app retries a temporary focus lookup failure once. If **Can't read focus** persists, check Paste User Simulator under **System Settings → Privacy & Security → Accessibility**.
+
+For **Sublime Text 4** and **Lean Term**, turn on **Compatibility Mode** in Settings and click inside the editor before pressing the shortcut. These apps can report only the focused window. Compatibility Mode also supports editors that report a group or web area. It types only while that window stays active. Clicking, pressing a key, or changing focus pauses typing. Refocus the original editor, check the caret, and resume. Simulated typos are off in this mode. Lean Term accepts a single line without control characters to avoid executing commands.
 
 The app uses Shift-Return for line breaks in multiline fields.
 

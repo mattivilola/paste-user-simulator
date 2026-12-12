@@ -100,27 +100,99 @@ final class TypingSession {
     private(set) var progress: Progress?
 
     private let modifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
-    private let textRoles = [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole]
-    private let opaqueRoles = ["AXWebArea", kAXGroupRole]
+    enum StartFailure: Error {
+        case unavailable, noField, needsCompatibility, secure, interrupted, eventSource, terminalControl
+    }
+
+    enum Mode: Equatable {
+        case field, compatibility
+
+        static func resolve(role: String, subrole: String?, bundleID: String?, hasWindow: Bool,
+                            isFocusedWindow: Bool, allowCompatibility: Bool, secureInput: Bool) throws -> Mode {
+            guard subrole != kAXSecureTextFieldSubrole else { throw StartFailure.secure }
+            if [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) { return .field }
+
+            // These custom editors expose only the document window. Never treat
+            // arbitrary windows, sheets or dialogs as typing destinations.
+            let windowEditor = (bundleID == "com.sublimetext.4" || bundleID == "com.mattivilola.leanterm") &&
+                role == kAXWindowRole &&
+                subrole == kAXStandardWindowSubrole && isFocusedWindow
+            guard windowEditor || role == "AXWebArea" || role == kAXGroupRole else { throw StartFailure.noField }
+            guard !secureInput else { throw StartFailure.secure }
+            guard hasWindow else { throw StartFailure.unavailable }
+            guard allowCompatibility else { throw StartFailure.needsCompatibility }
+            return .compatibility
+        }
+    }
+
+    static func validateInput(_ text: String, bundleID: String?) throws {
+        // Shift-Return can execute a command in a terminal.
+        if bundleID == "com.mattivilola.leanterm",
+           text.contains(where: \.isNewline) || text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) {
+            throw StartFailure.terminalControl
+        }
+    }
+
+    struct Destination {
+        let field: AXUIElement
+        let window: AXUIElement?
+        let role: String
+        let mode: Mode
+    }
+
+    func destination(in app: AXUIElement, bundleID: String?, allowCompatibility: Bool,
+                     firstAttempt: Bool = false) throws -> Destination {
+        guard let field = focusedElement(in: app),
+              let role = attribute(kAXRoleAttribute, of: field) as? String else { throw StartFailure.unavailable }
+        var subrole: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
+        guard status == .success || status == .noValue || status == .attributeUnsupported else {
+            throw StartFailure.unavailable
+        }
+        // A web editor may initially expose just its container. Give it a chance
+        // to expose the actual field before considering compatibility typing.
+        if firstAttempt, bundleID == "com.brave.Browser" || bundleID == "com.openai.codex",
+           [kAXWindowRole, kAXGroupRole, "AXWebArea"].contains(role),
+           subrole as? String != kAXSecureTextFieldSubrole {
+            throw StartFailure.unavailable
+        }
+        let window = elementAttribute(kAXFocusedWindowAttribute, of: app)
+        let mode = try Mode.resolve(role: role, subrole: subrole as? String, bundleID: bundleID,
+                                    hasWindow: window != nil, isFocusedWindow: window == field,
+                                    allowCompatibility: allowCompatibility, secureInput: IsSecureEventInputEnabled())
+        return Destination(field: field, window: window, role: role, mode: mode)
+    }
 
     func start(text: String, rate: Int, variation: TypingPace.Variation, typoRate: Int,
-               keepTypingInBackground: Bool, allowCompatibilityTyping: Bool, target: NSRunningApplication) {
+               keepTypingInBackground: Bool, allowCompatibilityTyping: Bool, target: NSRunningApplication) async throws {
+        try Self.validateInput(text, bundleID: target.bundleIdentifier)
         let pid = target.processIdentifier
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
-        guard task == nil, !text.isEmpty, let field = focusedElement(in: app),
-              let role = attribute(kAXRoleAttribute, of: field) as? String,
-              attribute(kAXSubroleAttribute, of: field) as? String != kAXSecureTextFieldSubrole,
-              let source = CGEventSource(stateID: .privateState)
-        else { NSSound.beep(); return }
-
-        let compatibility = !textRoles.contains(role)
-        let window = elementAttribute(kAXFocusedWindowAttribute, of: app)
-        if compatibility {
-            guard allowCompatibilityTyping, opaqueRoles.contains(role), window != nil, !IsSecureEventInputEnabled()
-            else { NSSound.beep(); return }
+        let input = hardwareInputCounts()
+        let destination: Destination
+        do {
+            destination = try self.destination(in: app, bundleID: target.bundleIdentifier,
+                                               allowCompatibility: allowCompatibilityTyping, firstAttempt: true)
+        } catch StartFailure.unavailable {
+            // The first AX request can time out while an editor populates its tree.
+            let window = elementAttribute(kAXFocusedWindowAttribute, of: app)
+            try await Task.sleep(for: .milliseconds(80))
+            guard target.isActive, hardwareInputCounts() == input else { throw StartFailure.interrupted }
+            AXUIElementSetMessagingTimeout(app, 0.5)
+            destination = try self.destination(in: app, bundleID: target.bundleIdentifier,
+                                               allowCompatibility: allowCompatibilityTyping)
+            AXUIElementSetMessagingTimeout(app, 0.15)
+            guard window == nil || window == destination.window else { throw StartFailure.interrupted }
         }
-        compatibilityInput = compatibility ? hardwareInputCounts() : nil
+        guard task == nil, !text.isEmpty, !Task.isCancelled, target.isActive,
+              hardwareInputCounts() == input else { throw StartFailure.interrupted }
+        guard let source = CGEventSource(stateID: .privateState) else { throw StartFailure.eventSource }
+        let field = destination.field
+        let window = destination.window
+        let role = destination.role
+        let compatibility = destination.mode == .compatibility
+        compatibilityInput = compatibility ? input : nil
         let initialRange = compatibility ? nil : selectedRange(in: field)
         let initialLength = compatibility ? nil : textLength(in: field)
         let startedEmpty = initialLength == 0 &&

@@ -7,6 +7,7 @@ import Sparkle
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let typing = TypingSession()
+    private var pendingStart: Task<Void, Never>?
     private lazy var feedback = TypingFeedbackPanel(onResume: { [weak self] in self?.resumeTyping() },
                                                    onStop: { [weak self] in self?.stopTyping(nil) },
                                                    onSpeedChange: { [weak self] in self?.adjustSpeed(by: $0) },
@@ -114,14 +115,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboardTimer?.invalidate()
-        typing.stop()
+        stopTyping(nil)
         hotKey.invalidate()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu.propertiesToUpdate.contains(.propertyItemTitle) else { return }
-        permissionItem.isHidden = CGPreflightPostEventAccess()
+        permissionItem.isHidden = hasTypingAccess
         refreshClipboard()
         refreshStatus()
         refreshClipboardPreview()
@@ -132,6 +133,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func toggleTyping() {
+        if let pendingStart {
+            pendingStart.cancel()
+            return
+        }
         if let progress = typing.progress {
             if progress.phase == .typing { stopTyping(nil) }
             else { resumeTyping() }
@@ -140,7 +145,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let target = NSWorkspace.shared.frontmostApplication,
               target.processIdentifier != ProcessInfo.processInfo.processIdentifier
         else { NSSound.beep(); return }
-        guard CGPreflightPostEventAccess() else {
+        guard hasTypingAccess else {
+            feedback.show("Accessibility needed", symbol: "lock", hint: "Allow access in System Settings")
             requestAccess()
             return
         }
@@ -148,13 +154,32 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSSound.beep()
             return
         }
-        typing.start(text: text, rate: speed, variation: speedVariation, typoRate: typoRate,
-                     keepTypingInBackground: keepTypingInBackground,
-                     allowCompatibilityTyping: allowCompatibilityTyping, target: target)
-        if typing.progress == nil {
-            let hint = allowCompatibilityTyping ? "Click inside the field and try again" :
-                "Try Compatibility Mode in Settings"
-            feedback.show("No text field detected", symbol: "keyboard", hint: hint)
+        pendingStart = Task {
+            defer { pendingStart = nil }
+            do {
+                try Task.checkCancellation()
+                try await typing.start(text: text, rate: speed, variation: speedVariation, typoRate: typoRate,
+                                       keepTypingInBackground: keepTypingInBackground,
+                                       allowCompatibilityTyping: allowCompatibilityTyping, target: target)
+            } catch {
+                guard !Task.isCancelled else { return }
+                switch error {
+                case TypingSession.StartFailure.interrupted: return
+                case TypingSession.StartFailure.secure:
+                    feedback.show("Secure input active", symbol: "lock", hint: "Typing is blocked for safety")
+                case TypingSession.StartFailure.needsCompatibility:
+                    feedback.show("Window-only editor", symbol: "keyboard", hint: "Enable Compatibility Mode")
+                case TypingSession.StartFailure.terminalControl:
+                    feedback.show("Terminal input blocked", symbol: "terminal", hint: "Copy one line without controls")
+                case TypingSession.StartFailure.noField:
+                    feedback.show("No text field detected", symbol: "keyboard", hint: "Click inside the editor and retry")
+                case TypingSession.StartFailure.eventSource:
+                    feedback.show("Keyboard unavailable", symbol: "keyboard", hint: "Restart Paste User Simulator")
+                default:
+                    feedback.show("Can't read focus", symbol: "keyboard", hint: "Check Accessibility access")
+                }
+                NSSound.beep()
+            }
         }
     }
 
@@ -246,15 +271,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings?.setSpeed(rate)
     }
 
-    @objc private func stopTyping(_ sender: Any?) { typing.stop() }
+    @objc private func stopTyping(_ sender: Any?) {
+        pendingStart?.cancel()
+        typing.stop()
+    }
 
     @objc private func frontmostAppChanged(_ notification: Notification) {
+        pendingStart?.cancel()
         if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
             typing.appDidSwitch(to: app.processIdentifier)
         }
     }
 
-    @objc private func requestAccess() { CGRequestPostEventAccess() }
+    // Permission to post events alone doesn't guarantee that we can inspect focus.
+    private var hasTypingAccess: Bool { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
+
+    @objc private func requestAccess() {
+        if !AXIsProcessTrusted() {
+            let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        } else {
+            CGRequestPostEventAccess()
+        }
+    }
 
     @objc private func checkForUpdates() { updater?.checkForUpdates(nil) }
 
